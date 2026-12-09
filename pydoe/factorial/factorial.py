@@ -926,11 +926,10 @@ def fracfact_aliasing(design: np.ndarray) -> tuple[list[str], np.ndarray]:
     alias structure is found with integer arithmetic instead of one NumPy
     reduction per subset.
 
-    A contrast and its negative are aliased too. Each column is first
-    flipped, where needed, so that it is :math:`+1` in the first run. Every
-    product of columns is then :math:`+1` in the first run, a contrast and
-    its negative share one bit pattern, and the sign of a term is the product
-    of the flips of its columns.
+    A contrast and its negative are aliased too. Their patterns are
+    complements, so each pattern with the first run set is merged with its
+    complement: a contrast and its negative then share one chain, and the
+    sign of a term is its sign in the first run.
 
     Examples
     --------
@@ -939,7 +938,7 @@ def fracfact_aliasing(design: np.ndarray) -> tuple[list[str], np.ndarray]:
     >>> fracfact_aliasing(fracfact("a b -ab"))[0]
     ['a = -bc', 'b = -ac', 'c = -ab', '-abc']
     """
-    _n_rounds, n_factors = design.shape
+    n_rounds, n_factors = design.shape
 
     if n_factors > 20:
         raise ValueError("Design too big, use 20 factors or less")
@@ -949,20 +948,12 @@ def fracfact_aliasing(design: np.ndarray) -> tuple[list[str], np.ndarray]:
 
     factors = range(n_factors)
 
-    # Flip each column that starts at its low level, so that every product of
-    # columns starts at +1 and a contrast and its negative get the same bit
-    # pattern. The sign of a term is the product of the flips of its columns.
-    column_flips = [1 if design[0, j] > 0 else -1 for j in factors]
-
-    # Bit i of column_bits[j] is set when the flipped column j is at its low
-    # level in run i.
+    # Bit i of column_bits[j] is set when design[i, j] is at its low level.
     column_bits = [
-        sum(
-            1 << int(row)
-            for row in np.flatnonzero(column_flips[j] * design[:, j] < 0)
-        )
+        sum(1 << int(row) for row in np.flatnonzero(design[:, j] < 0))
         for j in factors
     ]
+    all_runs = (1 << n_rounds) - 1
 
     all_combinations = itertools.chain.from_iterable(
         itertools.combinations(factors, n) for n in range(1, n_factors + 1)
@@ -975,8 +966,10 @@ def fracfact_aliasing(design: np.ndarray) -> tuple[list[str], np.ndarray]:
             contrast ^= column_bits[factor]
         aliases.setdefault(contrast, []).append(combination)
 
+    chains, negative = _merge_opposite_signs(aliases, all_runs)
+
     aliases_list = []
-    for alias in aliases.values():
+    for alias in chains.values():
         aliases_list.append(sorted(alias, key=lambda a: (len(a), a)))
     aliases_list = sorted(
         aliases_list, key=lambda lst: ([len(a) for a in lst], lst)
@@ -985,7 +978,7 @@ def fracfact_aliasing(design: np.ndarray) -> tuple[list[str], np.ndarray]:
     # The words of the defining relation, whose contrasts are constant, carry
     # their own sign (I = -ABC); every other term is signed against the first
     # term of its chain (A = -BC).
-    defining_words = set(aliases.get(0, ()))
+    defining_words = set(chains.get(0, ()))
 
     aliases_readable = []
     alias_matrix = np.zeros((n_factors, n_factors))
@@ -993,7 +986,7 @@ def fracfact_aliasing(design: np.ndarray) -> tuple[list[str], np.ndarray]:
     for alias in aliases_list:
         aliases_readable.append(
             _alias_chain_name(
-                alias, column_flips, defining=alias[0] in defining_words
+                alias, negative, defining=alias[0] in defining_words
             )
         )
         # Count the aliased pairs by interaction order rather than iterating
@@ -1014,8 +1007,51 @@ def fracfact_aliasing(design: np.ndarray) -> tuple[list[str], np.ndarray]:
     return aliases_readable, alias_vector
 
 
+def _merge_opposite_signs(
+    aliases: dict[int, list[tuple[int, ...]]], all_runs: int
+) -> tuple[dict[int, list[tuple[int, ...]]], set[tuple[int, ...]]]:
+    """
+    Merge the terms of a contrast with those of its negative.
+
+    Parameters
+    ----------
+    aliases : dict
+        The terms of each contrast, keyed on the bit pattern of the runs in
+        which the contrast is negative.
+    all_runs : int
+        The bit pattern with every run set.
+
+    Returns
+    -------
+    chains : dict
+        The terms of each contrast and of its negative, keyed on the pattern
+        of the two that is clear in the first run.
+    negative : set of tuple of int
+        The terms that are -1 in the first run, for the chains that mix
+        terms of both signs and for the defining relation. In any other
+        chain every term has the same sign, so no term needs a minus sign.
+    """
+    chains = {}
+    groups = {}
+    for contrast, terms in aliases.items():
+        key = contrast ^ all_runs if contrast & 1 else contrast
+        chains.setdefault(key, []).extend(terms)
+        groups.setdefault(key, []).append((contrast != key, terms))
+
+    negative = set()
+    for key, group in groups.items():
+        if len(group) > 1 or key == 0:
+            for is_negative, terms in group:
+                if is_negative:
+                    negative.update(terms)
+    return chains, negative
+
+
 def _alias_chain_name(
-    alias: list[tuple[int, ...]], column_flips: list[int], *, defining: bool
+    alias: list[tuple[int, ...]],
+    negative: set[tuple[int, ...]],
+    *,
+    defining: bool,
 ) -> str:
     """
     Write an alias chain as a string such as ``a = -bc``.
@@ -1024,8 +1060,8 @@ def _alias_chain_name(
     ----------
     alias : list of tuple of int
         The terms of the chain, each a tuple of column indices.
-    column_flips : list of int
-        The flip (+1 or -1) applied to each column of the design.
+    negative : set of tuple of int
+        The terms whose contrast is -1 in the first run.
     defining : bool
         Whether the chain is the defining relation, whose words are signed
         against the identity rather than against the first term.
@@ -1036,12 +1072,13 @@ def _alias_chain_name(
         The terms joined by `` = ``, with a minus sign on each term of
         opposite sign.
     """
-    signs = [math.prod(column_flips[f] for f in term) for term in alias]
-    reference = 1 if defining else signs[0]
+    # The defining words are signed against the identity, +1 in every run.
+    reference = False if defining else alias[0] in negative
+    names = string.ascii_lowercase
     return " = ".join([
-        ("-" if sign != reference else "")
-        + "".join([string.ascii_lowercase[f] for f in term])
-        for term, sign in zip(alias, signs, strict=True)
+        ("-" if (term in negative) != reference else "")
+        + "".join([names[f] for f in term])
+        for term in alias
     ])
 
 
