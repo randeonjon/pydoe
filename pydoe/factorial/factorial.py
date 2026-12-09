@@ -891,8 +891,13 @@ def fracfact_aliasing(design: np.ndarray) -> tuple[list[str], np.ndarray]:
     alias_map : list of str
         The map of aliases that the design inflicts. Each string in the list is
         a set of factors and interactions that are aliased among themselves, in
-        the format a = bcd = def etc. If there is no aliasing (n_erased=0) the
-        map simply lists all factors and interactions.
+        the format a = bcd = def etc. A minus sign marks a term whose contrast
+        is the negative of the contrast of the first term, as in a = -bc for
+        the fraction I = -ABC. The chain of the defining relation, whose
+        contrasts are constant, is signed against the identity instead, so it
+        reads like the defining relation without I: -abc for I = -ABC. If
+        there is no aliasing (n_erased=0) the map simply lists all factors and
+        interactions.
     alias_vector : 1d numpy.array
         The vector with the cost of the design in term of aliasings. Each cell
         in the array counts the number of aliasing between factors/interactions
@@ -920,6 +925,19 @@ def fracfact_aliasing(design: np.ndarray) -> tuple[list[str], np.ndarray]:
     columns is the bitwise *exclusive or* of their patterns, so the whole
     alias structure is found with integer arithmetic instead of one NumPy
     reduction per subset.
+
+    A contrast and its negative are aliased too. Each column is first
+    flipped, where needed, so that it is :math:`+1` in the first run. Every
+    product of columns is then :math:`+1` in the first run, a contrast and
+    its negative share one bit pattern, and the sign of a term is the product
+    of the flips of its columns.
+
+    Examples
+    --------
+    >>> fracfact_aliasing(fracfact("a b ab"))[0]
+    ['a = bc', 'b = ac', 'c = ab', 'abc']
+    >>> fracfact_aliasing(fracfact("a b -ab"))[0]
+    ['a = -bc', 'b = -ac', 'c = -ab', '-abc']
     """
     _n_rounds, n_factors = design.shape
 
@@ -932,9 +950,18 @@ def fracfact_aliasing(design: np.ndarray) -> tuple[list[str], np.ndarray]:
     all_names = string.ascii_lowercase
     factors = range(n_factors)
 
-    # Bit i of column_bits[j] is set when design[i, j] is at its low level.
+    # Flip each column that starts at its low level, so that every product of
+    # columns starts at +1 and a contrast and its negative get the same bit
+    # pattern. The sign of a term is the product of the flips of its columns.
+    column_flips = [1 if design[0, j] > 0 else -1 for j in factors]
+
+    # Bit i of column_bits[j] is set when the flipped column j is at its low
+    # level in run i.
     column_bits = [
-        sum(1 << int(row) for row in np.flatnonzero(design[:, j] < 0))
+        sum(
+            1 << int(row)
+            for row in np.flatnonzero(column_flips[j] * design[:, j] < 0)
+        )
         for j in factors
     ]
 
@@ -956,12 +983,21 @@ def fracfact_aliasing(design: np.ndarray) -> tuple[list[str], np.ndarray]:
         aliases_list, key=lambda lst: ([len(a) for a in lst], lst)
     )
 
+    # The words of the defining relation, whose contrasts are constant, carry
+    # their own sign (I = -ABC); every other term is signed against the first
+    # term of its chain (A = -BC).
+    defining_words = set(aliases.get(0, ()))
+
     aliases_readable = []
     alias_matrix = np.zeros((n_factors, n_factors))
 
     for alias in aliases_list:
+        signs = [math.prod(column_flips[f] for f in a) for a in alias]
+        reference = 1 if alias[0] in defining_words else signs[0]
         alias_readable = " = ".join([
-            "".join([all_names[f] for f in a]) for a in alias
+            ("-" if sign != reference else "")
+            + "".join([all_names[f] for f in a])
+            for a, sign in zip(alias, signs, strict=True)
         ])
         aliases_readable.append(alias_readable)
         # Count the aliased pairs by interaction order rather than iterating
