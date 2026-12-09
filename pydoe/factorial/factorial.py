@@ -947,7 +947,6 @@ def fracfact_aliasing(design: np.ndarray) -> tuple[list[str], np.ndarray]:
     if not np.all(np.abs(design) == 1):
         raise ValueError("Design must only contain the levels -1 and +1")
 
-    all_names = string.ascii_lowercase
     factors = range(n_factors)
 
     # Flip each column that starts at its low level, so that every product of
@@ -992,14 +991,11 @@ def fracfact_aliasing(design: np.ndarray) -> tuple[list[str], np.ndarray]:
     alias_matrix = np.zeros((n_factors, n_factors))
 
     for alias in aliases_list:
-        signs = [math.prod(column_flips[f] for f in a) for a in alias]
-        reference = 1 if alias[0] in defining_words else signs[0]
-        alias_readable = " = ".join([
-            ("-" if sign != reference else "")
-            + "".join([all_names[f] for f in a])
-            for a, sign in zip(alias, signs, strict=True)
-        ])
-        aliases_readable.append(alias_readable)
+        aliases_readable.append(
+            _alias_chain_name(
+                alias, column_flips, defining=alias[0] in defining_words
+            )
+        )
         # Count the aliased pairs by interaction order rather than iterating
         # over every pair: an alias chain holding `count[s]` terms of order
         # `s` contributes count[s] * count[t] pairs of orders (s, t), and
@@ -1016,6 +1012,37 @@ def fracfact_aliasing(design: np.ndarray) -> tuple[list[str], np.ndarray]:
     alias_vector = alias_matrix[alias_vector_indices(n_factors)]
 
     return aliases_readable, alias_vector
+
+
+def _alias_chain_name(
+    alias: list[tuple[int, ...]], column_flips: list[int], *, defining: bool
+) -> str:
+    """
+    Write an alias chain as a string such as ``a = -bc``.
+
+    Parameters
+    ----------
+    alias : list of tuple of int
+        The terms of the chain, each a tuple of column indices.
+    column_flips : list of int
+        The flip (+1 or -1) applied to each column of the design.
+    defining : bool
+        Whether the chain is the defining relation, whose words are signed
+        against the identity rather than against the first term.
+
+    Returns
+    -------
+    name : str
+        The terms joined by `` = ``, with a minus sign on each term of
+        opposite sign.
+    """
+    signs = [math.prod(column_flips[f] for f in term) for term in alias]
+    reference = 1 if defining else signs[0]
+    return " = ".join([
+        ("-" if sign != reference else "")
+        + "".join([string.ascii_lowercase[f] for f in term])
+        for term, sign in zip(alias, signs, strict=True)
+    ])
 
 
 def alias_vector_indices(n_factors: int) -> tuple[np.ndarray, np.ndarray]:
